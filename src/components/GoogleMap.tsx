@@ -6,11 +6,7 @@ import {
   useImperativeHandle,
   forwardRef,
 } from "react";
-import {
-  GoogleMap,
-  useJsApiLoader,
-  DrawingManager,
-} from "@react-google-maps/api";
+import { GoogleMap, useJsApiLoader } from "@react-google-maps/api";
 
 const containerStyle = {
   width: "100%",
@@ -54,11 +50,26 @@ export interface GoogleMapComponentRef {
   ) => void;
 }
 
-const libraries: ("drawing" | "places" | "geometry")[] = [
-  "drawing",
-  "places",
-  "geometry",
-];
+// The "drawing" library (DrawingManager) was removed from the Maps JavaScript API
+// in v3.65, so shapes are drawn with our own click handlers below.
+const libraries: ("places" | "geometry")[] = ["places", "geometry"];
+
+type DrawMode = "polygon" | "rectangle" | "circle";
+
+const SHAPE_STYLE = {
+  strokeColor: "#FF0000",
+  strokeOpacity: 0.8,
+  strokeWeight: 2,
+  fillColor: "#FF0000",
+  fillOpacity: 0.35,
+};
+
+const DRAW_HINTS: Record<DrawMode, string> = {
+  polygon:
+    "Click to add points. Double-click or press Enter to finish. Esc to cancel.",
+  rectangle: "Click one corner, then the opposite corner. Esc to cancel.",
+  circle: "Click the center, then click to set the radius. Esc to cancel.",
+};
 
 export const GoogleMapComponent = forwardRef<
   GoogleMapComponentRef,
@@ -96,9 +107,13 @@ export const GoogleMapComponent = forwardRef<
     const [map, setMap] = useState<google.maps.Map | null>(null);
     const [initialCenter] = useState<{ lat: number; lng: number }>(center);
     const [polygons, setPolygons] = useState<PolygonData[]>([]);
-    const drawingManagerRef = useRef<google.maps.drawing.DrawingManager | null>(
+    const [activeDrawMode, setActiveDrawMode] = useState<DrawMode | null>(
       null
     );
+    const polygonsRef = useRef<PolygonData[]>([]);
+    useEffect(() => {
+      polygonsRef.current = polygons;
+    }, [polygons]);
     const geocoderRef = useRef<google.maps.Geocoder | null>(null);
     const polygonIdCounter = useRef(0);
     const mapInitializedRef = useRef(false);
@@ -222,11 +237,6 @@ export const GoogleMapComponent = forwardRef<
             )} ha) exceeds the maximum allowed size of 1000 hectares. Please draw a smaller polygon.`
           );
 
-          // Reset drawing mode
-          if (drawingManagerRef.current) {
-            drawingManagerRef.current.setDrawingMode(null);
-          }
-
           return;
         }
 
@@ -295,24 +305,8 @@ export const GoogleMapComponent = forwardRef<
             return prev;
           });
         },
-        setDrawingMode: (mode: "polygon" | "rectangle" | "circle" | null) => {
-          if (drawingManagerRef.current) {
-            if (mode === "polygon") {
-              drawingManagerRef.current.setDrawingMode(
-                google.maps.drawing.OverlayType.POLYGON
-              );
-            } else if (mode === "rectangle") {
-              drawingManagerRef.current.setDrawingMode(
-                google.maps.drawing.OverlayType.RECTANGLE
-              );
-            } else if (mode === "circle") {
-              drawingManagerRef.current.setDrawingMode(
-                google.maps.drawing.OverlayType.CIRCLE
-              );
-            } else {
-              drawingManagerRef.current.setDrawingMode(null);
-            }
-          }
+        setDrawingMode: (mode: DrawMode | null) => {
+          setActiveDrawMode(mode);
         },
         clearPolygons: () => {
           setPolygons((prev) => {
@@ -459,136 +453,184 @@ export const GoogleMapComponent = forwardRef<
       ]
     );
 
-    // Initialize drawing manager
-    const onDrawingManagerLoad = useCallback(
-      (drawingManager: google.maps.drawing.DrawingManager) => {
-        // Clear any existing listeners to prevent duplicates
-        if (drawingManagerRef.current) {
-          google.maps.event.clearInstanceListeners(drawingManagerRef.current);
-        }
+    // Keep the latest completion handler without restarting a drawing in progress
+    const onDrawingCompleteRef = useRef(onDrawingComplete);
+    useEffect(() => {
+      onDrawingCompleteRef.current = onDrawingComplete;
+    }, [onDrawingComplete]);
 
-        drawingManagerRef.current = drawingManager;
+    // Custom drawing: replaces the removed DrawingManager
+    useEffect(() => {
+      if (!map || !activeDrawMode) return;
 
-        const polygonCompleteListener = google.maps.event.addListener(
-          drawingManager,
-          "polygoncomplete",
-          (polygon: google.maps.Polygon) => {
-            onDrawingComplete(polygon, "polygon");
-            drawingManager.setDrawingMode(null);
-          }
+      const mode = activeDrawMode;
+      const listeners: google.maps.MapsEventListener[] = [];
+      const points: google.maps.LatLng[] = [];
+      let preview: google.maps.Polyline | google.maps.Rectangle | google.maps.Circle | null =
+        null;
+
+      // Let clicks on existing shapes reach the map while drawing
+      const existing = polygonsRef.current;
+      existing.forEach((p) => p.polygon.setOptions({ clickable: false }));
+      map.setOptions({
+        draggableCursor: "crosshair",
+        disableDoubleClickZoom: true,
+      });
+
+      const finish = (polygon: google.maps.Polygon | null) => {
+        cleanup();
+        setActiveDrawMode(null);
+        if (polygon) onDrawingCompleteRef.current(polygon, mode);
+      };
+
+      const makePolygon = (path: google.maps.LatLngLiteral[]) =>
+        new google.maps.Polygon({
+          ...SHAPE_STYLE,
+          paths: path,
+          map,
+          clickable: true,
+          editable: true,
+          zIndex: 1,
+        });
+
+      const finishPolygon = () => {
+        // A double-click also fires two clicks at the same spot: drop repeats
+        const path = points.filter(
+          (pt, i) => i === 0 || !pt.equals(points[i - 1])
         );
+        if (path.length < 3) return;
+        finish(makePolygon(path.map((pt) => pt.toJSON())));
+      };
 
-        const rectangleCompleteListener = google.maps.event.addListener(
-          drawingManager,
-          "rectanglecomplete",
-          (rectangle: google.maps.Rectangle) => {
-            // Convert rectangle bounds to polygon
-            const bounds = rectangle.getBounds();
-            if (bounds) {
-              const ne = bounds.getNorthEast();
-              const sw = bounds.getSouthWest();
+      listeners.push(
+        map.addListener("click", (e: google.maps.MapMouseEvent) => {
+          if (!e.latLng) return;
+          const pt = e.latLng;
 
-              const rectanglePath: google.maps.LatLngLiteral[] = [
-                { lat: sw.lat(), lng: sw.lng() },
-                { lat: ne.lat(), lng: sw.lng() },
-                { lat: ne.lat(), lng: ne.lng() },
-                { lat: sw.lat(), lng: ne.lng() },
-              ];
-
-              const polygon = new google.maps.Polygon({
-                paths: rectanglePath,
-                strokeColor: "#FF0000",
-                strokeOpacity: 0.8,
-                strokeWeight: 2,
-                fillColor: "#FF0000",
-                fillOpacity: 0.35,
-                map: map || undefined,
+          if (mode === "polygon") {
+            points.push(pt);
+            if (!preview) {
+              preview = new google.maps.Polyline({
+                ...SHAPE_STYLE,
+                map,
+                clickable: false,
               });
-
-              rectangle.setMap(null); // Remove rectangle, keep polygon
-              onDrawingComplete(polygon, "rectangle");
-              drawingManager.setDrawingMode(null);
             }
+            (preview as google.maps.Polyline).setPath([...points, pt]);
+            return;
           }
-        );
 
-        const circleCompleteListener = google.maps.event.addListener(
-          drawingManager,
-          "circlecomplete",
-          (circle: google.maps.Circle) => {
-            // Convert circle to polygon
-            if (!map) {
-              console.error("Map is not available for circle conversion");
-              circle.setMap(null);
-              drawingManager.setDrawingMode(null);
-              return;
-            }
+          if (points.length === 0) {
+            points.push(pt);
+            preview =
+              mode === "rectangle"
+                ? new google.maps.Rectangle({
+                    ...SHAPE_STYLE,
+                    map,
+                    clickable: false,
+                    bounds: new google.maps.LatLngBounds(pt, pt),
+                  })
+                : new google.maps.Circle({
+                    ...SHAPE_STYLE,
+                    map,
+                    clickable: false,
+                    center: pt,
+                    radius: 0,
+                  });
+            return;
+          }
 
-            try {
-              const center = circle.getCenter();
-              const radius = circle.getRadius();
-
-              if (!center) {
-                throw new Error("Circle center is not defined");
-              }
-
-              // Create a circular polygon with 64 points
-              const points: google.maps.LatLngLiteral[] = [];
-              const numPoints = 64;
-
-              for (let i = 0; i < numPoints; i++) {
-                const angle = (i * 360) / numPoints;
-                const point = google.maps.geometry.spherical.computeOffset(
-                  center,
-                  radius,
-                  angle
-                );
-                points.push({ lat: point.lat(), lng: point.lng() });
-              }
-
-              const polygon = new google.maps.Polygon({
-                paths: points,
-                strokeColor: "#FF0000",
-                strokeOpacity: 0.8,
-                strokeWeight: 2,
-                fillColor: "#FF0000",
-                fillOpacity: 0.35,
-                map: map,
-                clickable: true,
-                editable: true,
-              });
-
-              circle.setMap(null); // Remove circle, keep polygon
-              onDrawingComplete(polygon, "circle");
-              drawingManager.setDrawingMode(null);
-            } catch (error) {
-              console.error("Error converting circle to polygon:", error);
-              window.alert(
-                `Error creating circle: ${
-                  error instanceof Error ? error.message : String(error)
-                }`
+          const start = points[0];
+          if (mode === "rectangle") {
+            const sw = {
+              lat: Math.min(start.lat(), pt.lat()),
+              lng: Math.min(start.lng(), pt.lng()),
+            };
+            const ne = {
+              lat: Math.max(start.lat(), pt.lat()),
+              lng: Math.max(start.lng(), pt.lng()),
+            };
+            if (sw.lat === ne.lat || sw.lng === ne.lng) return;
+            finish(
+              makePolygon([
+                { lat: sw.lat, lng: sw.lng },
+                { lat: ne.lat, lng: sw.lng },
+                { lat: ne.lat, lng: ne.lng },
+                { lat: sw.lat, lng: ne.lng },
+              ])
+            );
+          } else {
+            const radius = google.maps.geometry.spherical.computeDistanceBetween(
+              start,
+              pt
+            );
+            if (radius === 0) return;
+            const circlePath: google.maps.LatLngLiteral[] = [];
+            const numPoints = 64;
+            for (let i = 0; i < numPoints; i++) {
+              circlePath.push(
+                google.maps.geometry.spherical
+                  .computeOffset(start, radius, (i * 360) / numPoints)
+                  .toJSON()
               );
-              circle.setMap(null);
-              drawingManager.setDrawingMode(null);
             }
+            finish(makePolygon(circlePath));
           }
-        );
+        })
+      );
 
-        // Cleanup function to remove listeners
-        return () => {
-          if (polygonCompleteListener) {
-            google.maps.event.removeListener(polygonCompleteListener);
+      listeners.push(
+        map.addListener("mousemove", (e: google.maps.MapMouseEvent) => {
+          if (!e.latLng || !preview || points.length === 0) return;
+          const pt = e.latLng;
+          if (mode === "polygon") {
+            (preview as google.maps.Polyline).setPath([...points, pt]);
+          } else if (mode === "rectangle") {
+            const start = points[0];
+            (preview as google.maps.Rectangle).setBounds({
+              south: Math.min(start.lat(), pt.lat()),
+              west: Math.min(start.lng(), pt.lng()),
+              north: Math.max(start.lat(), pt.lat()),
+              east: Math.max(start.lng(), pt.lng()),
+            });
+          } else {
+            (preview as google.maps.Circle).setRadius(
+              google.maps.geometry.spherical.computeDistanceBetween(
+                points[0],
+                pt
+              )
+            );
           }
-          if (rectangleCompleteListener) {
-            google.maps.event.removeListener(rectangleCompleteListener);
-          }
-          if (circleCompleteListener) {
-            google.maps.event.removeListener(circleCompleteListener);
-          }
-        };
-      },
-      [onDrawingComplete, map]
-    );
+        })
+      );
+
+      if (mode === "polygon") {
+        listeners.push(map.addListener("dblclick", finishPolygon));
+      }
+
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === "Escape") finish(null);
+        else if (e.key === "Enter" && mode === "polygon") finishPolygon();
+      };
+      window.addEventListener("keydown", onKeyDown);
+
+      let cleanedUp = false;
+      function cleanup() {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        listeners.forEach((l) => l.remove());
+        window.removeEventListener("keydown", onKeyDown);
+        preview?.setMap(null);
+        preview = null;
+        existing.forEach((p) => p.polygon.setOptions({ clickable: true }));
+        map!.setOptions({
+          draggableCursor: null,
+          disableDoubleClickZoom: false,
+        });
+      }
+
+      return cleanup;
+    }, [map, activeDrawMode]);
 
     // Geocode country and create rectangular polygon
     useEffect(() => {
@@ -707,22 +749,8 @@ export const GoogleMapComponent = forwardRef<
 
     // Control drawing mode from parent
     useEffect(() => {
-      if (drawingManagerRef.current && drawingMode !== undefined) {
-        if (drawingMode === "polygon") {
-          drawingManagerRef.current.setDrawingMode(
-            google.maps.drawing.OverlayType.POLYGON
-          );
-        } else if (drawingMode === "rectangle") {
-          drawingManagerRef.current.setDrawingMode(
-            google.maps.drawing.OverlayType.RECTANGLE
-          );
-        } else if (drawingMode === "circle") {
-          drawingManagerRef.current.setDrawingMode(
-            google.maps.drawing.OverlayType.CIRCLE
-          );
-        } else {
-          drawingManagerRef.current.setDrawingMode(null);
-        }
+      if (drawingMode !== undefined) {
+        setActiveDrawMode(drawingMode);
       }
     }, [drawingMode]);
 
@@ -742,51 +770,28 @@ export const GoogleMapComponent = forwardRef<
     }
 
     return (
-      <GoogleMap
-        mapContainerStyle={containerStyle}
-        center={initialCenter}
-        zoom={zoom}
-        onLoad={onLoad}
-        onUnmount={onUnmount}
-        options={{
-          disableDefaultUI: true,
-          zoomControl: false,
-          streetViewControl: false,
-          mapTypeControl: false,
-          fullscreenControl: false,
-          mapTypeId: mapTypeId,
-        }}
-      >
-        <DrawingManager
-          onLoad={onDrawingManagerLoad}
+      <div className="relative w-full h-full">
+        <GoogleMap
+          mapContainerStyle={containerStyle}
+          center={initialCenter}
+          zoom={zoom}
+          onLoad={onLoad}
+          onUnmount={onUnmount}
           options={{
-            drawingMode: null,
-            drawingControl: false, // Hide default controls
-            polygonOptions: {
-              fillColor: "#FF0000",
-              fillOpacity: 0.35,
-              strokeWeight: 2,
-              clickable: true,
-              editable: true,
-              zIndex: 1,
-            },
-            rectangleOptions: {
-              fillColor: "#FF0000",
-              fillOpacity: 0.35,
-              strokeWeight: 2,
-              clickable: true,
-              editable: true,
-            },
-            circleOptions: {
-              fillColor: "#FF0000",
-              fillOpacity: 0.35,
-              strokeWeight: 2,
-              clickable: true,
-              editable: true,
-            },
+            disableDefaultUI: true,
+            zoomControl: false,
+            streetViewControl: false,
+            mapTypeControl: false,
+            fullscreenControl: false,
+            mapTypeId: mapTypeId,
           }}
         />
-      </GoogleMap>
+        {activeDrawMode && (
+          <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-10 rounded-md bg-slate-900/85 px-3 py-2 text-sm text-white shadow-lg">
+            {DRAW_HINTS[activeDrawMode]}
+          </div>
+        )}
+      </div>
     );
   }
 );

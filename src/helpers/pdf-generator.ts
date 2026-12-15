@@ -394,7 +394,7 @@ export function generatePDFReport(data: PDFReportData): void {
       
       doc.setFontSize(10);
       doc.setFont("helvetica", "normal");
-      Object.entries(analysis.summary_panels).forEach(([key, panel]) => {
+      Object.values(analysis.summary_panels).forEach((panel) => {
         checkPageBreak(25);
         doc.setFont("helvetica", "bold");
         doc.text(panel.title, margin + 5, yPos);

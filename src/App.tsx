@@ -56,7 +56,7 @@ type SummaryPanelKey =
   | "risk_breakdown"
   | "outlook";
 
-type AnalysisResponse = {
+export type AnalysisResponse = {
   location_id: string;
   time_window: {
     start_date: string;
