@@ -5,6 +5,8 @@ import path from 'path'
 
 // https://vite.dev/config/
 export default defineConfig({
+  // Served from https://wave-az.github.io/web/ on GitHub Pages
+  base: process.env.GITHUB_PAGES ? "/web/" : "/",
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
