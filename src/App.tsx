@@ -1,5 +1,5 @@
 // src/App.tsx
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useMemo } from "react";
 import {
   Map,
   Square,
@@ -48,6 +48,20 @@ import {
 import { SimpleCombobox, type SimpleOption } from "./components/SimpleCombobox";
 import { CURRENT_YEAR, getDaysInMonth, MIN_YEAR } from "./helpers/date-helper";
 import { generatePDFReport } from "./helpers/pdf-generator";
+import { generateDemoAnalysis } from "./helpers/demo-analysis";
+
+const API_URL =
+  import.meta.env.VITE_API_URL || "http://localhost:3000/suitability/analyze";
+// Demo mode returns generated sample results instead of calling the API
+const DEMO_MODE = import.meta.env.VITE_DEMO_MODE === "true";
+
+// Map fill colors, matching the suitability score text colors
+const getSuitabilityFillColor = (score: number): string => {
+  if (score <= 30) return "#dc2626";
+  if (score <= 50) return "#f97316";
+  if (score <= 70) return "#eab308";
+  return "#16a34a";
+};
 
 type SummaryPanelKey =
   | "flood_risk"
@@ -261,8 +275,6 @@ function App() {
     };
   };
 
-  const API_URL = "http://localhost:3000/suitability/analyze";
-
   const buildApiRequestBody = () => {
     const coords = getActiveCoordinates();
     const bbox = computeBoundingBox(coords);
@@ -292,17 +304,23 @@ function App() {
       setIsRequesting(true);
       const body = buildApiRequestBody();
 
-      const res = await fetch(API_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
+      let response: AnalysisResponse;
+      if (DEMO_MODE) {
+        await new Promise((resolve) => setTimeout(resolve, 800));
+        response = generateDemoAnalysis(body.aoi.value, body.periods.current);
+      } else {
+        const res = await fetch(API_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
 
-      if (!res.ok) {
-        throw new Error(`Request failed with status ${res.status}`);
+        if (!res.ok) {
+          throw new Error(`Request failed with status ${res.status}`);
+        }
+
+        response = (await res.json()) as AnalysisResponse;
       }
-
-      const response = (await res.json()) as AnalysisResponse;
 
       // Store analysis for the selected polygon (or first polygon if none selected)
       const polygonId =
@@ -713,6 +731,18 @@ function App() {
     },
   };
 
+  // Color analysed zones on the map by suitability score
+  const polygonFillColors = useMemo(
+    () =>
+      Object.fromEntries(
+        Object.entries(analysis).map(([id, result]) => [
+          id,
+          getSuitabilityFillColor(result.suitability.score),
+        ])
+      ),
+    [analysis]
+  );
+
   // Get analysis for selected polygon
   const getCurrentAnalysis = (): AnalysisResponse | null => {
     if (!selectedPolygonId) return null;
@@ -906,6 +936,7 @@ function App() {
           searchQuery={locationSearch}
           drawingMode={drawingMode}
           selectedPolygonId={selectedPolygonId}
+          polygonFillColors={polygonFillColors}
           mapTypeId={mapType}
           onPolygonComplete={(polygonData) => {
             if (polygonData.center) {
@@ -980,6 +1011,13 @@ function App() {
         />
         {/* slight dark overlay on top of map */}
         <div className="pointer-events-none absolute inset-0 bg-black/20" />
+
+        {DEMO_MODE && (
+          <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 z-10 rounded-full bg-amber-100/95 px-4 py-2 text-xs font-medium text-amber-900 shadow-lg">
+            Demo mode: analysis results are sample data, not real satellite
+            analysis
+          </div>
+        )}
 
         {/* Custom Zoom Controls - Bottom Left */}
         <div className="pointer-events-none absolute bottom-4 left-4 z-10">

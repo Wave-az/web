@@ -29,6 +29,8 @@ interface GoogleMapComponentProps {
   onPolygonsUpdate?: (polygons: PolygonData[]) => void;
   onPolygonClick?: (polygonData: PolygonData) => void;
   selectedPolygonId?: string | null;
+  // Fill color per polygon ID, e.g. from its suitability score
+  polygonFillColors?: Record<string, string>;
   searchQuery?: string;
   drawingMode?: "polygon" | "rectangle" | "circle" | null;
   onMapLoaded?: (isLoaded: boolean) => void;
@@ -83,6 +85,7 @@ export const GoogleMapComponent = forwardRef<
       onPolygonsUpdate,
       onPolygonClick,
       selectedPolygonId,
+      polygonFillColors,
       searchQuery,
       drawingMode,
       onMapLoaded,
@@ -198,23 +201,24 @@ export const GoogleMapComponent = forwardRef<
     // Update polygon styles based on selection
     useEffect(() => {
       polygons.forEach((polyData) => {
+        const fill = polygonFillColors?.[polyData.id];
         if (polyData.id === selectedPolygonId) {
           polyData.polygon.setOptions({
             strokeColor: "#0000FF",
             strokeWeight: 3,
-            fillColor: "#0000FF",
-            fillOpacity: 0.4,
+            fillColor: fill ?? "#0000FF",
+            fillOpacity: fill ? 0.5 : 0.4,
           });
         } else {
           polyData.polygon.setOptions({
-            strokeColor: "#FF0000",
+            strokeColor: fill ?? "#FF0000",
             strokeWeight: 2,
-            fillColor: "#FF0000",
-            fillOpacity: 0.35,
+            fillColor: fill ?? "#FF0000",
+            fillOpacity: fill ? 0.45 : 0.35,
           });
         }
       });
-    }, [selectedPolygonId, polygons]);
+    }, [selectedPolygonId, polygons, polygonFillColors]);
 
     // Handle polygon complete from drawing manager
     const onDrawingComplete = useCallback(
